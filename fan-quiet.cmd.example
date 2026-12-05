@@ -1,0 +1,17 @@
+@echo off
+rem ============================================================
+rem 可选风扇钩子：进入关灯模式时执行。
+rem
+rem 使用方法：
+rem   1. 把本文件复制/改名为 fan-quiet.cmd
+rem   2. 把下面 rem 开头的示例命令替换成你的风扇工具命令
+rem   3. 确认 fan-restore.cmd 能恢复原来的风扇设置
+rem
+rem 脚本以管理员权限运行，工作目录是 LightsOut.exe 所在目录。
+rem 只有文件存在时才会执行；最长等待时间由 lightsout.ini 控制。
+rem ============================================================
+
+rem 示例（不要直接照抄，改成你的工具和参数）：
+rem "C:\Program Files\Vendor\FanTool\FanTool.exe" --profile quiet
+
+exit /b 0

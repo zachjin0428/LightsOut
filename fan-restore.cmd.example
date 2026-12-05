@@ -1,0 +1,16 @@
+@echo off
+rem ============================================================
+rem 可选风扇钩子：退出关灯模式时执行，用来恢复原来的风扇设置。
+rem
+rem 使用方法：
+rem   1. 把本文件复制/改名为 fan-restore.cmd
+rem   2. 填入与 fan-quiet.cmd 对应的恢复命令
+rem   3. 建议先手动测试一次，确认能恢复
+rem
+rem 脚本以管理员权限运行，工作目录是 LightsOut.exe 所在目录。
+rem ============================================================
+
+rem 示例（不要直接照抄，改成你的工具和参数）：
+rem "C:\Program Files\Vendor\FanTool\FanTool.exe" --profile default
+
+exit /b 0
