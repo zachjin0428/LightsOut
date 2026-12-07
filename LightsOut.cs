@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
+using System.Drawing.Drawing2D;
 using System.Globalization;
 using System.IO;
 using System.Linq;
@@ -18,7 +19,7 @@ namespace LightsOut
 {
     internal static class Program
     {
-        internal const string Version = "1.0.0";
+        internal const string Version = "1.1.0";
         internal const string PowerSaverGuid = "a1841308-3541-4fab-bc81-f71556f20b4a";
         internal const string BalancedGuid = "381b4222-f694-41f0-9685-ff5bb260df2e";
         internal const string HighPerformanceGuid = "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c";
@@ -1114,18 +1115,28 @@ namespace LightsOut
 
     internal sealed class OverlayContext : ApplicationContext
     {
+        private const double RingHoldSeconds = 5.0;
+
         private readonly List<OverlayForm> forms = new List<OverlayForm>();
         private readonly Cursor blankCursor;
         private readonly Native.LowLevelKeyboardProc hookProc;
+        private readonly Native.LowLevelKeyboardProc mouseHookProc;
         private WinTimer topmostTimer;
         private WinTimer autoExitTimer;
+        private WinTimer ringTimer;
+        private WinTimer cursorTimer;
         private IntPtr hook = IntPtr.Zero;
+        private IntPtr mouseHook = IntPtr.Zero;
+        private OverlayForm ringTarget;
+        private Stopwatch ringStopwatch;
+        private bool ringActive;
         private bool exiting;
 
         internal OverlayContext(int autoExitSeconds)
         {
             blankCursor = CreateBlankCursor();
             hookProc = new Native.LowLevelKeyboardProc(KeyboardHookCallback);
+            mouseHookProc = new Native.LowLevelKeyboardProc(MouseHookCallback);
 
             Screen[] screens = Screen.AllScreens;
             for (int i = 0; i < screens.Length; i++)
@@ -1156,8 +1167,18 @@ namespace LightsOut
             topmostTimer.Tick += TopmostTimerTick;
             topmostTimer.Start();
 
+            if (blankCursor != null) Native.SetCursor(blankCursor.Handle);
+            cursorTimer = new WinTimer();
+            cursorTimer.Interval = 100;
+            cursorTimer.Tick += CursorTimerTick;
+            cursorTimer.Start();
+
             hook = Native.SetWindowsHookEx(Native.WH_KEYBOARD_LL, hookProc, Native.GetModuleHandle(null), 0);
             if (hook == IntPtr.Zero) Program.Log("全局键盘钩子安装失败，ESC 仅在黑层获得焦点时有效。错误=" + Marshal.GetLastWin32Error());
+
+            mouseHook = Native.SetWindowsHookEx(Native.WH_MOUSE_LL, mouseHookProc, Native.GetModuleHandle(null), 0);
+            if (mouseHook == IntPtr.Zero) Program.Log("全局鼠标钩子安装失败，鼠标拦截和右键长按退出不可用。错误=" + Marshal.GetLastWin32Error());
+            Program.Log("INPUT_HOOKS keyboard=" + (hook != IntPtr.Zero ? "1" : "0") + " mouse=" + (mouseHook != IntPtr.Zero ? "1" : "0"));
 
             if (autoExitSeconds > 0)
             {
@@ -1204,12 +1225,26 @@ namespace LightsOut
             Program.Log("隐藏黑层并退出。");
             try { if (topmostTimer != null) topmostTimer.Stop(); } catch { }
             try { if (autoExitTimer != null) autoExitTimer.Stop(); } catch { }
+            try { if (ringTimer != null) ringTimer.Stop(); } catch { }
+            try { if (cursorTimer != null) cursorTimer.Stop(); } catch { }
+            if (ringTarget != null)
+            {
+                try { ringTarget.HideRing(); } catch { }
+                ringTarget = null;
+            }
+            ringActive = false;
+            ringStopwatch = null;
             try
             {
                 if (hook != IntPtr.Zero)
                 {
                     Native.UnhookWindowsHookEx(hook);
                     hook = IntPtr.Zero;
+                }
+                if (mouseHook != IntPtr.Zero)
+                {
+                    Native.UnhookWindowsHookEx(mouseHook);
+                    mouseHook = IntPtr.Zero;
                 }
             }
             catch { }
@@ -1228,7 +1263,6 @@ namespace LightsOut
             if (exiting) return;
             if (e.CloseReason == CloseReason.WindowsShutDown || e.CloseReason == CloseReason.TaskManagerClosing) return;
             e.Cancel = true;
-            RequestExit();
         }
 
         private void TopmostTimerTick(object sender, EventArgs e)
@@ -1249,6 +1283,17 @@ namespace LightsOut
             }
         }
 
+        private void CursorTimerTick(object sender, EventArgs e)
+        {
+            if (exiting) return;
+            try
+            {
+                if (blankCursor != null) Native.SetCursor(blankCursor.Handle);
+                else Native.SetCursor(IntPtr.Zero);
+            }
+            catch { }
+        }
+
         private void AutoExitTimerTick(object sender, EventArgs e)
         {
             if (autoExitTimer != null) autoExitTimer.Stop();
@@ -1265,12 +1310,103 @@ namespace LightsOut
                     int vkCode = Marshal.ReadInt32(lParam);
                     if (vkCode == Native.VK_ESCAPE)
                     {
+                        Program.Log("ESC_PRESSED");
                         Program.RequestExit();
-                        return new IntPtr(1);
                     }
                 }
+                return new IntPtr(1);
             }
             return Native.CallNextHookEx(hook, nCode, wParam, lParam);
+        }
+
+        private IntPtr MouseHookCallback(int nCode, IntPtr wParam, IntPtr lParam)
+        {
+            if (nCode >= 0)
+            {
+                int message = wParam.ToInt32();
+                if (message == Native.WM_RBUTTONDOWN) StartRing();
+                else if (message == Native.WM_RBUTTONUP) EndRing();
+                return new IntPtr(1);
+            }
+            return Native.CallNextHookEx(mouseHook, nCode, wParam, lParam);
+        }
+
+        private void StartRing()
+        {
+            if (exiting || ringActive) return;
+            OverlayForm target = FindRingTarget();
+            if (target == null) return;
+
+            ringActive = true;
+            ringTarget = target;
+            ringStopwatch = Stopwatch.StartNew();
+            target.ShowRing();
+
+            if (ringTimer == null)
+            {
+                ringTimer = new WinTimer();
+                ringTimer.Interval = 40;
+                ringTimer.Tick += RingTimerTick;
+            }
+            ringTimer.Start();
+            Program.Log("RIGHT_HOLD_START screen=" + target.ScreenInfo.DeviceName);
+        }
+
+        private void RingTimerTick(object sender, EventArgs e)
+        {
+            if (!ringActive) return;
+            double elapsed = ringStopwatch != null ? ringStopwatch.Elapsed.TotalSeconds : 0.0;
+            float progress = (float)Math.Min(1.0, elapsed / RingHoldSeconds);
+            if (ringTarget != null) ringTarget.SetRingProgress(progress);
+            if (progress >= 1f) CompleteRing();
+        }
+
+        private void EndRing()
+        {
+            if (!ringActive) return;
+            double elapsed = ringStopwatch != null ? ringStopwatch.Elapsed.TotalSeconds : 0.0;
+            if (elapsed >= RingHoldSeconds) CompleteRing();
+            else CancelRing("released");
+        }
+
+        private void CancelRing(string reason)
+        {
+            if (!ringActive) return;
+            ringActive = false;
+            if (ringTimer != null) ringTimer.Stop();
+            if (ringTarget != null) ringTarget.HideRing();
+            Program.Log("RIGHT_HOLD_CANCEL " + reason);
+            ringTarget = null;
+            ringStopwatch = null;
+        }
+
+        private void CompleteRing()
+        {
+            if (!ringActive) return;
+            ringActive = false;
+            if (ringTimer != null) ringTimer.Stop();
+            if (ringTarget != null) ringTarget.SetRingProgress(1f);
+            Program.Log("RIGHT_HOLD_COMPLETE");
+            RequestExit();
+        }
+
+        private OverlayForm FindRingTarget()
+        {
+            OverlayForm primary = null;
+            Screen cursorScreen = null;
+            try { cursorScreen = Screen.FromPoint(Cursor.Position); } catch { }
+
+            for (int i = 0; i < forms.Count; i++)
+            {
+                OverlayForm form = forms[i];
+                if (form.ScreenInfo.Primary) primary = form;
+                if (cursorScreen != null && string.Equals(form.ScreenInfo.DeviceName, cursorScreen.DeviceName, StringComparison.OrdinalIgnoreCase))
+                {
+                    return form;
+                }
+            }
+            if (primary != null) return primary;
+            return forms.Count > 0 ? forms[0] : null;
         }
 
         protected override void Dispose(bool disposing)
@@ -1279,12 +1415,19 @@ namespace LightsOut
             {
                 try { if (topmostTimer != null) topmostTimer.Dispose(); } catch { }
                 try { if (autoExitTimer != null) autoExitTimer.Dispose(); } catch { }
+                try { if (ringTimer != null) ringTimer.Dispose(); } catch { }
+                try { if (cursorTimer != null) cursorTimer.Dispose(); } catch { }
                 try
                 {
                     if (hook != IntPtr.Zero)
                     {
                         Native.UnhookWindowsHookEx(hook);
                         hook = IntPtr.Zero;
+                    }
+                    if (mouseHook != IntPtr.Zero)
+                    {
+                        Native.UnhookWindowsHookEx(mouseHook);
+                        mouseHook = IntPtr.Zero;
                     }
                 }
                 catch { }
@@ -1307,6 +1450,23 @@ namespace LightsOut
         {
             try
             {
+                const int size = 32;
+                int stride = (size + 7) / 8;
+                byte[] andMask = new byte[stride * size];
+                byte[] xorMask = new byte[stride * size];
+                for (int i = 0; i < andMask.Length; i++) andMask[i] = 0xFF;
+
+                IntPtr handle = Native.CreateCursor(Native.GetModuleHandle(null), 0, 0, size, size, andMask, xorMask);
+                if (handle != IntPtr.Zero) return new Cursor(handle);
+                Program.Log("透明光标创建失败，使用备用光标。错误=" + Marshal.GetLastWin32Error());
+            }
+            catch (Exception ex)
+            {
+                Program.Log("透明光标创建异常: " + ex.Message);
+            }
+
+            try
+            {
                 using (Bitmap bitmap = new Bitmap(32, 32))
                 {
                     IntPtr handle = bitmap.GetHicon();
@@ -1322,8 +1482,12 @@ namespace LightsOut
 
     internal sealed class OverlayForm : Form
     {
+        private readonly Screen screen;
+        private readonly RingControl ring;
+
         internal OverlayForm(Screen screen, Cursor cursor)
         {
+            this.screen = screen;
             AutoScaleMode = AutoScaleMode.None;
             BackColor = Color.Black;
             ForeColor = Color.Black;
@@ -1335,8 +1499,43 @@ namespace LightsOut
             KeyPreview = true;
             DoubleBuffered = true;
             Text = "LightsOut";
-            Cursor = cursor != null ? cursor : Cursors.Default;
+
+            Cursor cursorToUse = cursor != null ? cursor : Cursors.Default;
+            Cursor = cursorToUse;
             SetStyle(ControlStyles.Opaque | ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint, true);
+
+            ring = new RingControl();
+            ring.Cursor = cursorToUse;
+            ring.Visible = false;
+            Controls.Add(ring);
+        }
+
+        internal Screen ScreenInfo
+        {
+            get { return screen; }
+        }
+
+        internal void ShowRing()
+        {
+            int diameter = (int)(Math.Min(ClientSize.Width, ClientSize.Height) * 0.20);
+            if (diameter < 180) diameter = 180;
+            if (diameter > 520) diameter = 520;
+            ring.Bounds = new Rectangle((ClientSize.Width - diameter) / 2, (ClientSize.Height - diameter) / 2, diameter, diameter);
+            ring.SetProgress(0f);
+            ring.Visible = true;
+            ring.BringToFront();
+        }
+
+        internal void SetRingProgress(float progress)
+        {
+            ring.SetProgress(progress);
+        }
+
+        internal void HideRing()
+        {
+            Rectangle bounds = ring.Bounds;
+            ring.Visible = false;
+            Invalidate(bounds);
         }
 
         protected override CreateParams CreateParams
@@ -1351,7 +1550,7 @@ namespace LightsOut
 
         protected override void OnPaint(PaintEventArgs e)
         {
-            e.Graphics.Clear(Color.Black);
+            e.Graphics.FillRectangle(Brushes.Black, e.ClipRectangle);
         }
 
         protected override void OnKeyDown(KeyEventArgs e)
@@ -1371,7 +1570,8 @@ namespace LightsOut
             const int WM_SETCURSOR = 0x0020;
             if (m.Msg == WM_SETCURSOR)
             {
-                Native.SetCursor(IntPtr.Zero);
+                if (Cursor != null && Cursor.Handle != Cursors.Default.Handle) Native.SetCursor(Cursor.Handle);
+                else Native.SetCursor(IntPtr.Zero);
                 m.Result = new IntPtr(1);
                 return;
             }
@@ -1379,11 +1579,59 @@ namespace LightsOut
         }
     }
 
+    internal sealed class RingControl : Control
+    {
+        private float progress;
+
+        internal RingControl()
+        {
+            SetStyle(ControlStyles.UserPaint | ControlStyles.Opaque | ControlStyles.AllPaintingInWmPaint | ControlStyles.DoubleBuffer, true);
+            BackColor = Color.Black;
+            TabStop = false;
+        }
+
+        internal void SetProgress(float value)
+        {
+            if (value < 0f) value = 0f;
+            if (value > 1f) value = 1f;
+            progress = value;
+            Invalidate();
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            e.Graphics.Clear(Color.Black);
+
+            int size = Math.Min(ClientSize.Width, ClientSize.Height);
+            int penWidth = Math.Max(6, size / 20);
+            int inset = penWidth + 4;
+            Rectangle ringBounds = new Rectangle(inset, inset, size - inset * 2, size - inset * 2);
+            if (ringBounds.Width <= 0 || ringBounds.Height <= 0) return;
+
+            using (Pen background = new Pen(Color.FromArgb(52, 55, 62), penWidth))
+            using (Pen foreground = new Pen(Color.FromArgb(236, 239, 245), penWidth))
+            {
+                foreground.StartCap = LineCap.Round;
+                foreground.EndCap = LineCap.Round;
+                e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+                e.Graphics.DrawEllipse(background, ringBounds);
+                float sweep = 360f * progress;
+                if (sweep > 0.5f)
+                {
+                    e.Graphics.DrawArc(foreground, ringBounds, -90f, sweep);
+                }
+            }
+        }
+    }
+
     internal static class Native
     {
         internal const int WH_KEYBOARD_LL = 13;
+        internal const int WH_MOUSE_LL = 14;
         internal const int WM_KEYDOWN = 0x0100;
         internal const int WM_SYSKEYDOWN = 0x0104;
+        internal const int WM_RBUTTONDOWN = 0x0204;
+        internal const int WM_RBUTTONUP = 0x0205;
         internal const int VK_ESCAPE = 0x1B;
 
         internal const uint ES_CONTINUOUS = 0x80000000;
@@ -1421,6 +1669,9 @@ namespace LightsOut
 
         [DllImport("user32.dll")]
         internal static extern IntPtr SetCursor(IntPtr hCursor);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        internal static extern IntPtr CreateCursor(IntPtr hInst, int xHotSpot, int yHotSpot, int nWidth, int nHeight, byte[] pvANDPlane, byte[] pvXORPlane);
 
         [DllImport("kernel32.dll")]
         internal static extern uint SetThreadExecutionState(uint esFlags);
