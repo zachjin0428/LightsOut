@@ -10,7 +10,11 @@ if (-not (Test-Path $csc)) {
 }
 
 $source = Join-Path $PSScriptRoot 'LightsOut.cs'
+$icon = Join-Path $PSScriptRoot 'LightsOut.ico'
 $output = Join-Path $PSScriptRoot 'LightsOut.exe'
+if (-not (Test-Path $icon)) {
+    throw 'Cannot find LightsOut.ico.'
+}
 
 $compilerArgs = @(
     '/nologo',
@@ -18,6 +22,7 @@ $compilerArgs = @(
     '/optimize+',
     '/codepage:65001',
     ('/out:' + $output),
+    ('/win32icon:' + $icon),
     '/reference:System.dll',
     '/reference:System.Core.dll',
     '/reference:System.Drawing.dll',
